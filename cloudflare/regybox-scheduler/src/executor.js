@@ -385,7 +385,11 @@ export async function executePlan({
             now,
             onTrace: (event) => recordTrace(recorder, event),
           });
-      await client.bootstrapSession();
+      if (platform === "bookr") {
+        await client.bootstrapSession({ needsSubscription: dispatches.some(({ operation }) => operation === "enroll") });
+      } else {
+        await client.bootstrapSession();
+      }
       await recordTrace(recorder, {
         scope: "session",
         code: "session_bootstrap_succeeded",

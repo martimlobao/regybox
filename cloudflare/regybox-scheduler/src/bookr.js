@@ -228,12 +228,12 @@ async function authEncryptionKey(secret) {
   return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
 
-export async function saveBookrSession(kv, bootstrapCookie, cookieHeader) {
+export async function saveBookrSession(kv, bootstrapCookie, cookieHeader, subscriptionId = null) {
   if (!kv?.put) return;
   const crypto = requireCrypto();
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const key = await authEncryptionKey(bootstrapCookie);
-  const plaintext = new TextEncoder().encode(JSON.stringify({ v: 1, cookieHeader }));
+  const plaintext = new TextEncoder().encode(JSON.stringify({ v: 1, cookieHeader, subscriptionId }));
   const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
   await kv.put(AUTH_KV_KEY, JSON.stringify({ v: 1, iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(ciphertext)) }));
 }
@@ -252,7 +252,9 @@ export async function loadBookrSession(kv, bootstrapCookie) {
     const value = JSON.parse(new TextDecoder().decode(plaintext));
     if (value?.v !== 1 || typeof value.cookieHeader !== "string") return null;
     parseBookrAuthCookie(value.cookieHeader);
-    return value.cookieHeader;
+    const subscriptionId = typeof value.subscriptionId === "string" && UUID_RE.test(value.subscriptionId)
+      ? value.subscriptionId : null;
+    return { cookieHeader: value.cookieHeader, subscriptionId };
   } catch {
     // A secret rotation must not make the Worker unusable; bootstrap again.
     return null;
@@ -490,7 +492,7 @@ async function bookrResponseError(response) {
     // Error bodies are untrusted and optional. The status remains sufficient.
   }
   if (reason === "waitlist_full") return new ClassIsOverbookedError();
-  if (reason === "subscription_not_valid_for_session") return new BookrSubscriptionError();
+  if (response.status >= 400 && response.status < 500 && reason === "subscription_not_valid_for_session") return new BookrSubscriptionError();
   if (reason) return new BookrBookingError(reason);
   return new Error(`Bookr request failed with HTTP ${response.status}`);
 }
@@ -533,26 +535,33 @@ export function createBookrClient({
   if (!authCookie) throw new BookrLoginError("BOOKR_AUTH_COOKIE is required");
   const bootstrapCookie = parseBookrAuthCookie(authCookie).cookieHeader;
   let cookieHeader = bootstrapCookie;
-  let lastDurablyPersistedCookie = null;
+  let persisted = null;
+  let lastWriteAt = 0;
+  let usingCachedSubscription = false;
   let subscriptionId = null;
   let requestSequence = 0;
   const initialDays = new Map();
   const trace = async (event) => { try { await onTrace(safeTrace(event)); } catch { /* tracing is best effort */ } };
 
-  async function persistCookieHeader() {
-    if (!persistSession || !kv?.put || cookieHeader === lastDurablyPersistedCookie) return;
-    const cookieToPersist = cookieHeader;
+  async function persistCredentials() {
+    if (!persistSession || !kv?.put || (cookieHeader === persisted?.cookieHeader && subscriptionId === persisted.subscriptionId)) return;
+    // A token rotation must be durable immediately. A subsequent dashboard
+    // lookup can change the ID within KV's one-write-per-key-per-second limit.
+    const delay = lastWriteAt + 1000 - Date.now();
+    if (delay > 0) await defaultSleep(delay);
+    const snapshot = { cookieHeader, subscriptionId };
     const persistenceStartedAt = now();
     await trace({ level: "info", scope: "session", code: "bookr_credentials_write_started", message: "Persisting encrypted Bookr credentials" });
     try {
-      await saveBookrSession(kv, bootstrapCookie, cookieToPersist);
+      await saveBookrSession(kv, bootstrapCookie, snapshot.cookieHeader, snapshot.subscriptionId);
+      lastWriteAt = Date.now();
     } catch (error) {
       await trace({ level: "error", scope: "session", code: "bookr_credentials_write_failed", message: "Encrypted Bookr credential persistence failed", data: { durationMs: now() - persistenceStartedAt } });
       throw error;
     }
     await trace({ level: "info", scope: "session", code: "bookr_credentials_written", message: "Encrypted Bookr credentials persisted", data: { durationMs: now() - persistenceStartedAt } });
     // A failed KV write must remain retryable and must never imply durability.
-    lastDurablyPersistedCookie = cookieToPersist;
+    persisted = snapshot;
   }
 
   async function request(path, { method = "GET", body, mutation = false, openingAt, context = {} } = {}) {
@@ -601,7 +610,7 @@ export function createBookrClient({
         // Every accepted first-party rotation is durable before an isolate can
         // be reclaimed. A failed write after a successful mutation response
         // leaves the mutation outcome ambiguous.
-        if (didRotateCookie) await persistCookieHeader();
+        if (didRotateCookie) await persistCredentials();
       } catch (error) {
         if (mutation && response.ok) throw postResponseFailure();
         throw error;
@@ -658,7 +667,7 @@ export function createBookrClient({
         // Only replace and persist the durable cookie after the response has
         // passed JSON and session-shape validation.
         cookieHeader = refreshedCookie;
-        await persistCookieHeader();
+        await persistCredentials();
         return;
       }
       if ([400, 401, 403].includes(response.status)) throw new BookrLoginError(undefined, response.status);
@@ -684,15 +693,24 @@ export function createBookrClient({
     return initialDays.get(classDate);
   }
 
-  async function bootstrapSession() {
+  async function bootstrapSession({ needsSubscription = true } = {}) {
     // A status probe may safely read the worker's current encrypted session, but
     // persistSession controls all writes and refresh persistence.
-    const cached = await loadBookrSession(kv, bootstrapCookie);
-    if (cached) {
-      cookieHeader = cached;
-      lastDurablyPersistedCookie = cached;
-    }
+    persisted = await loadBookrSession(kv, bootstrapCookie);
+    if (persisted) cookieHeader = persisted.cookieHeader;
+    subscriptionId = persisted?.subscriptionId ?? null;
+    usingCachedSubscription = subscriptionId !== null;
     await refreshIfNeeded();
+    // Read-only status checks always validate the live dashboard.
+    if (persistSession && (!needsSubscription || subscriptionId)) return { subscriptionId };
+    await readSubscription();
+    await persistCredentials();
+    return { authenticated: true, subscriptionId };
+  }
+
+  async function readSubscription() {
+    usingCachedSubscription = false;
+    subscriptionId = null;
     const response = await request("/dashboard");
     const { text: document, responseBytes } = await responseDocument(response);
     await trace({ level: "info", scope: "bookr", code: "bookr_dashboard_read", message: "Bookr dashboard read", data: { responseBytes } });
@@ -705,8 +723,6 @@ export function createBookrClient({
       if (!(error instanceof BookrSubscriptionError)) throw error;
       subscriptionId = null;
     }
-    await persistCookieHeader();
-    return { authenticated: true, subscriptionId };
   }
 
   async function verify(sessionId, expected) {
@@ -726,6 +742,7 @@ export function createBookrClient({
       throw new UnparseableError("Bookr did not return the changed class");
     }
     const actual = expected.operation === "enroll" ? session.userIsEnrolled : !session.userIsEnrolled;
+    if (!actual && expected.allowUnbooked && !session.userIsWaitlisted) return null;
     if (!actual) {
       await trace({ level: "error", scope: "bookr", code: "mutation_verification_failed", message: "Bookr read-back did not confirm the requested booking state", data: { operation: expected.operation, durationMs: now() - verificationStartedAt, reason: "state_not_confirmed", userIsEnrolled: session.userIsEnrolled, userIsWaitlisted: session.userIsWaitlisted } });
       throw new BookrMutationVerificationError();
@@ -752,6 +769,23 @@ export function createBookrClient({
       // This explicit rejection guarantees no booking occurred. Let the caller
       // retry an opening-boundary race without another calendar round trip.
       if (error instanceof BookrBookingError && error.reason === "booking_window_not_open") throw error;
+      // Only replay an explicitly rejected cached ID after confirming no
+      // booking exists and finding a different active subscription.
+      if (operation === "enroll" && usingCachedSubscription && error instanceof BookrSubscriptionError) {
+        const rejected = subscriptionId;
+        usingCachedSubscription = false;
+        subscriptionId = null;
+        try {
+          const booked = await verify(selected.id, { operation, date: selected.date, allowUnbooked: true });
+          if (booked) return booked;
+          await readSubscription();
+        } finally {
+          if (subscriptionId === rejected) subscriptionId = null;
+          await persistCredentials();
+        }
+        if (!subscriptionId) throw error;
+        return mutate(operation, selected);
+      }
       // A lost transport has no authoritative response, and a successful HTTP
       // status with an unreadable body may still mean Bookr applied the change.
       // Both outcomes are ambiguous; deterministic 4xx/auth/restriction errors
