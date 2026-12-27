@@ -19,7 +19,8 @@ const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_JuWdfAk6mf9Yt75um1Gv6A_5sdMSIAk
 const AUTH_COOKIE = "sb-jphimrpybgssduyuziaw-auth-token";
 const MAX_COOKIE_CHUNKS = 16;
 const COOKIE_CHUNK_SIZE = 3180;
-const MAX_RESPONSE_BYTES = 512 * 1024;
+const MAX_API_BYTES = 512 * 1024;
+const MAX_DASHBOARD_BYTES = 2 * 1024 * 1024;
 const OPENING_BOUNDARY_GRACE_MS = 30_000;
 const MAX_REFRESH_ATTEMPTS = 3;
 const defaultRefreshBackoffMs = (attempt) => attempt * 250;
@@ -422,15 +423,16 @@ export function isAllowedBookrRequest(url, method) {
     (resolvedMethod === "POST" || resolvedMethod === "DELETE");
 }
 
-async function responseText(response) {
+async function responseText(response, maxBytes) {
   const length = Number(response.headers.get("content-length"));
-  if (Number.isFinite(length) && length > MAX_RESPONSE_BYTES) throw new UnparseableError("Bookr response exceeded size limit");
+  if (Number.isFinite(length) && length > maxBytes) throw new UnparseableError("Bookr response exceeded size limit");
   const reader = response.body?.getReader?.();
   if (!reader) {
     // Keep compatibility with minimal response doubles and empty responses.
     const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > MAX_RESPONSE_BYTES) throw new UnparseableError("Bookr response exceeded size limit");
-    return text;
+    const responseBytes = new TextEncoder().encode(text).byteLength;
+    if (responseBytes > maxBytes) throw new UnparseableError("Bookr response exceeded size limit");
+    return { text, responseBytes };
   }
   const decoder = new TextDecoder();
   const parts = [];
@@ -441,14 +443,14 @@ async function responseText(response) {
       if (done) break;
       const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
       totalBytes += chunk.byteLength;
-      if (totalBytes > MAX_RESPONSE_BYTES) {
+      if (totalBytes > maxBytes) {
         try { await reader.cancel(); } catch { /* cancellation is best effort */ }
         throw new UnparseableError("Bookr response exceeded size limit");
       }
       parts.push(decoder.decode(chunk, { stream: true }));
     }
     parts.push(decoder.decode());
-    return parts.join("");
+    return { text: parts.join(""), responseBytes: totalBytes };
   } finally {
     reader.releaseLock?.();
   }
@@ -466,7 +468,7 @@ async function responseJson(response) {
   if (!contentType?.toLowerCase().includes("application/json")) {
     throw new UnparseableError("Bookr returned an unexpected response type");
   }
-  const text = await responseText(response);
+  const { text } = await responseText(response, MAX_API_BYTES);
   try { return JSON.parse(text); } catch { throw new UnparseableError("Bookr returned invalid JSON"); }
 }
 
@@ -475,7 +477,7 @@ async function responseDocument(response) {
   if (!contentType.includes("text/html") && !contentType.includes("text/x-component")) {
     throw new UnparseableError("Bookr returned an unexpected dashboard response type");
   }
-  return responseText(response);
+  return responseText(response, MAX_DASHBOARD_BYTES);
 }
 
 async function bookrResponseError(response) {
@@ -692,7 +694,8 @@ export function createBookrClient({
     }
     await refreshIfNeeded();
     const response = await request("/dashboard");
-    const document = await responseDocument(response);
+    const { text: document, responseBytes } = await responseDocument(response);
+    await trace({ level: "info", scope: "bookr", code: "bookr_dashboard_read", message: "Bookr dashboard read", data: { responseBytes } });
     try {
       subscriptionId = extractInitialSubscriptionId(document);
     } catch (error) {

@@ -1407,6 +1407,26 @@ test("Bookr status-style client never rotates an expiring session or writes KV",
   assert.equal(kv.values.size, 0);
 });
 
+test("Bookr accepts dashboard HTML up to 2 MiB and traces only the byte count", async () => {
+  const events = [];
+  const dashboard = 'initialSubscription:{"id":"' + subscriptionId + '"}';
+  const limit = 2 * 1024 * 1024;
+  const body = dashboard.padStart(limit, " ");
+  const client = createBookrClient({
+    authCookie: authCookie(),
+    fetchImpl: async () => dashboardResponse(body, { headers: { "content-length": String(limit) } }),
+    onTrace: (event) => events.push(event),
+  });
+  assert.equal((await client.bootstrapSession()).subscriptionId, subscriptionId);
+  assert.deepEqual(events.find((event) => event.code === "bookr_dashboard_read").data, { responseBytes: limit });
+
+  const oversized = createBookrClient({
+    authCookie: authCookie(),
+    fetchImpl: async () => dashboardResponse("é" + body.slice(1)),
+  });
+  await assert.rejects(() => oversized.bootstrapSession(), /size limit/);
+});
+
 test("Bookr bounds chunked response reads and cancels an oversized body", async () => {
   let pulls = 0;
   let canceled = false;

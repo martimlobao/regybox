@@ -15,6 +15,7 @@ const DATA_FIELDS = new Set([
   "classTime",
   "classType",
   "durationMs",
+  "responseBytes",
   "decision",
   "elapsedMs",
   "enrollmentOpensAt",
