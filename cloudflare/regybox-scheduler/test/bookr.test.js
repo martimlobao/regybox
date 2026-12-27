@@ -143,7 +143,7 @@ test("Bookr auth session is encrypted in KV and fails safely after secret rotati
   await saveBookrSession(kv, bootstrap, refreshed);
   assert.ok(kv.values.values().next().value.includes("ciphertext"));
   assert.ok(!kv.values.values().next().value.includes("access-token"));
-  assert.equal(await loadBookrSession(kv, bootstrap), refreshed);
+  assert.equal((await loadBookrSession(kv, bootstrap)).cookieHeader, refreshed);
   assert.equal(await loadBookrSession(kv, `${BOOKR_AUTH_COOKIE_NAME}=different`), null);
 });
 
@@ -799,6 +799,66 @@ test("Bookr cached timezone formatters preserve daylight saving transitions", ()
   assert.equal(autumn.end, "01:30");
 });
 
+test("Bookr reuses an encrypted subscription through token refresh but checks status live", async () => {
+  const kv = memoryKv();
+  const bootstrap = authCookie(1);
+  await saveBookrSession(kv, bootstrap, bootstrap, subscriptionId);
+  assert.ok(!JSON.stringify([...kv.values.values()]).includes(subscriptionId));
+  const options = {
+    authCookie: bootstrap, kv, now: () => 10_000,
+    fetchImpl: async (url) => {
+      assert.ok(url.includes("/auth/v1/token"));
+      return jsonResponse({ access_token: "new", refresh_token: "rotated", expires_at: 2_100_000_000 });
+    },
+  };
+  assert.equal((await createBookrClient(options).bootstrapSession()).subscriptionId, subscriptionId);
+  const stored = await loadBookrSession(kv, bootstrap);
+  assert.equal(stored.subscriptionId, subscriptionId);
+  assert.notEqual(stored.cookieHeader, bootstrap);
+  const probe = createBookrClient({ ...options, persistSession: false, fetchImpl: async () => dashboardResponse("initialSubscription:null") });
+  assert.equal((await probe.bootstrapSession()).subscriptionId, null);
+  assert.deepEqual(await loadBookrSession(kv, bootstrap), stored);
+});
+
+test("Bookr skips dashboard on cancellation even without a cached subscription", async () => {
+  const client = createBookrClient({ authCookie: authCookie(), fetchImpl: async () => assert.fail("unexpected fetch") });
+  await client.bootstrapSession({ needsSubscription: false });
+});
+
+for (const scenario of ["changed", "unchanged", "already booked", "read failed"]) {
+  test("Bookr handles rejected cached subscription: " + scenario, async () => {
+    const kv = memoryKv();
+    const cookie = authCookie();
+    const replacement = "33333333-3333-4333-8333-333333333333";
+    await saveBookrSession(kv, cookie, cookie, subscriptionId);
+    const posts = [];
+    const client = createBookrClient({
+      authCookie: cookie, kv,
+      fetchImpl: async (url, options) => {
+        if (options.method === "POST") {
+          posts.push(JSON.parse(options.body).subscriptionId);
+          if (posts.length === 1) return jsonResponse({ error: "subscription_not_valid_for_session" }, { status: 400 });
+          return jsonResponse({ status: "booked" });
+        }
+        if (url.endsWith("/dashboard")) {
+          const id = scenario === "changed" ? replacement : subscriptionId;
+          return dashboardResponse('initialSubscription:{"id":"' + id + '"}');
+        }
+        if (scenario === "read failed") throw new Error("calendar unavailable");
+        const booked = scenario === "already booked" || posts.length === 2;
+        return jsonResponse({ selectedDaySessions: [apiSession({ currentUserBookingStatus: booked ? "booked" : null })] });
+      },
+    });
+    await client.bootstrapSession();
+    const booking = client.enroll({ id: sessionId, date: "2026-09-05", start: "06:30" });
+    if (scenario === "unchanged") await assert.rejects(booking, BookrSubscriptionError);
+    else if (scenario === "read failed") await assert.rejects(booking, /calendar unavailable/);
+    else assert.equal((await booking).userIsEnrolled, true);
+    assert.deepEqual(posts, scenario === "changed" ? [subscriptionId, replacement] : [subscriptionId]);
+    assert.equal((await loadBookrSession(kv, cookie)).subscriptionId, scenario === "changed" ? replacement : null);
+  });
+}
+
 test("Bookr persists bootstrap once and reuses durable credentials across polls and clients", async () => {
   const kv = memoryKv();
   const put = kv.put;
@@ -816,7 +876,8 @@ test("Bookr persists bootstrap once and reuses durable credentials across polls 
   await client.listClasses("2026-09-05");
   await client.listClasses("2026-09-05");
   await client.bootstrapSession();
-  await createBookrClient(options).bootstrapSession();
+  const next = createBookrClient({ ...options, fetchImpl: async () => assert.fail("unexpected dashboard request") });
+  assert.equal((await next.bootstrapSession()).subscriptionId, subscriptionId);
   assert.equal(writes, 1);
 });
 
@@ -835,13 +896,13 @@ test("Bookr persists each accepted rotation once before returning", async () => 
       : jsonResponse({ selectedDaySessions: [apiSession()] }, { headers: { "set-cookie": `${calendarCookie}; Path=/; Secure` } }),
   });
   await client.bootstrapSession();
-  assert.equal(writes, 1);
-  assert.equal(await loadBookrSession(kv, bootstrap), dashboardCookie);
-  await client.listClasses("2026-09-05");
   assert.equal(writes, 2);
-  assert.equal(await loadBookrSession(kv, bootstrap), calendarCookie);
+  assert.deepEqual(await loadBookrSession(kv, bootstrap), { cookieHeader: dashboardCookie, subscriptionId });
   await client.listClasses("2026-09-05");
-  assert.equal(writes, 2);
+  assert.equal(writes, 3);
+  assert.deepEqual(await loadBookrSession(kv, bootstrap), { cookieHeader: calendarCookie, subscriptionId });
+  await client.listClasses("2026-09-05");
+  assert.equal(writes, 3);
 });
 
 test("Bookr retries initial persistence after a failed write", async () => {
@@ -858,7 +919,7 @@ test("Bookr retries initial persistence after a failed write", async () => {
   await assert.rejects(() => client.bootstrapSession(), /KV unavailable/);
   await client.bootstrapSession();
   assert.equal(writes, 2);
-  assert.equal(await loadBookrSession(kv, bootstrap), bootstrap);
+  assert.equal((await loadBookrSession(kv, bootstrap)).cookieHeader, bootstrap);
 });
 
 test("Bookr verifies an ambiguous booking result without replaying the mutation", async () => {
@@ -1283,8 +1344,8 @@ test("Bookr retries a pre-response refresh failure and persists the successful r
   await client.bootstrapSession();
   assert.equal(refreshCalls, 2);
   assert.deepEqual(waits, [250]);
-  assert.equal(writes, 1);
-  assert.equal(await loadBookrSession(kv, original), rotated);
+  assert.equal(writes, 2);
+  assert.deepEqual(await loadBookrSession(kv, original), { cookieHeader: rotated, subscriptionId });
 });
 
 test("Bookr retries transient refresh statuses but never retries auth rejections", async () => {
@@ -1327,7 +1388,7 @@ test("Bookr persists a complete refreshed auth cookie returned by the dashboard"
   });
 
   await client.bootstrapSession();
-  assert.equal(await loadBookrSession(kv, bootstrap), refreshed);
+  assert.equal((await loadBookrSession(kv, bootstrap)).cookieHeader, refreshed);
 });
 
 test("Bookr persists an accepted auth-cookie rotation from a calendar response", async () => {
@@ -1354,7 +1415,7 @@ test("Bookr persists an accepted auth-cookie rotation from a calendar response",
 
   await client.bootstrapSession();
   await client.listClasses("2026-09-05");
-  assert.equal(await loadBookrSession(kv, bootstrap), rotated);
+  assert.equal((await loadBookrSession(kv, bootstrap)).cookieHeader, rotated);
 });
 
 test("Bookr keeps the last known-good cookie after a rejected response", async () => {
@@ -1405,6 +1466,29 @@ test("Bookr status-style client never rotates an expiring session or writes KV",
   await assert.rejects(() => client.bootstrapSession(), BookrSessionRefreshRequiredError);
   assert.equal(requestCount, 0);
   assert.equal(kv.values.size, 0);
+});
+
+test("Bookr accepts dashboard HTML up to 2 MiB and traces only the byte count", async () => {
+  const events = [];
+  const now = () => Date.parse("2026-09-05T06:00:00Z");
+  const dashboard = `Café initialSubscription:{"id":"${subscriptionId}"}`;
+  const limit = 2 * 1024 * 1024;
+  const body = " ".repeat(limit - Buffer.byteLength(dashboard)) + dashboard;
+  const client = createBookrClient({
+    now,
+    authCookie: authCookie(),
+    fetchImpl: async () => dashboardResponse(body, { headers: { "content-length": String(limit) } }),
+    onTrace: (event) => events.push(event),
+  });
+  assert.equal((await client.bootstrapSession()).subscriptionId, subscriptionId);
+  assert.deepEqual(events.find((event) => event.code === "bookr_dashboard_read").data, { responseBytes: limit });
+
+  const oversized = createBookrClient({
+    now,
+    authCookie: authCookie(),
+    fetchImpl: async () => dashboardResponse(body + " "),
+  });
+  await assert.rejects(() => oversized.bootstrapSession(), /size limit/);
 });
 
 test("Bookr bounds chunked response reads and cancels an oversized body", async () => {

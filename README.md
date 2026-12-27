@@ -392,6 +392,11 @@ Secrets**, then you're back in business.
   the Worker does not infer a personal queue position from participant lists.
   Booking verification, cache writes, and email delivery have separate entries
   and durations, so a slow email cannot be mistaken for a late booking.
+- **Bookr subscription**: the Worker caches the active subscription ID with the
+  encrypted login in KV. Cancellation-only runs skip the dashboard. The status
+  page still checks it live. If Bookr rejects a cached subscription, the Worker
+  retries only after confirming there is no booking and finding a different
+  active subscription on the dashboard.
 - **Bookr run coordination**: overlapping scheduled invocations run sequentially
   through a SQLite Durable Object. Deploy the current `wrangler.jsonc`, including
   its `BOOKR_COORDINATOR` binding and migration; the deploy button and updater
